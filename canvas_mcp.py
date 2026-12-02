@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only Canvas MCP server (stdlib only) for any MCP client.
+"""GET-only Canvas MCP server (stdlib only).
 
 Reuses canvas.py's HTTP client. The Canvas token comes from CANVAS_TOKEN or
 the OS keychain, so it is not written into this repo or into a client config
@@ -18,7 +18,7 @@ import json
 import os
 import sys
 import urllib.error
-from datetime import timedelta
+import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -51,8 +51,9 @@ def http_authorized(path, authorization, secret):
     a secret in the path can land in client logs.
     """
     path = (path or "").split("?")[0]
-    header_ok = hmac.compare_digest(authorization or "", f"Bearer {secret}") and path == "/mcp"
-    path_ok = hmac.compare_digest(path, f"/mcp/{secret}")
+    header_ok = path == "/mcp" and hmac.compare_digest(
+        (authorization or "").encode(), f"Bearer {secret}".encode())
+    path_ok = hmac.compare_digest(path.encode(), f"/mcp/{secret}".encode())
     return bool(header_ok or path_ok)
 
 
@@ -87,26 +88,7 @@ def t_upcoming(a):
 
 
 def t_due(a):
-    # Built from per-course assignments: the planner endpoint misses new courses.
-    now = cv.now_local()
-    horizon = now + timedelta(days=max(1, int(a.get("days", 14))))
-    rows = []
-    for c in _term_courses(a.get("term")):
-        for x in cv.api_get_safe(cfg(), f"courses/{c['id']}/assignments",
-                                 {"per_page": 100, "include[]": ["submission"]}):
-            due = x.get("due_at")
-            if not due:
-                continue
-            try:
-                from datetime import datetime
-                dt = datetime.fromisoformat(due.replace("Z", "+00:00")).astimezone()
-            except Exception:
-                continue
-            if now <= dt <= horizon:
-                rows.append({"due": due, "course": cv.course_label(c), "assignment": x.get("name"),
-                             "status": (x.get("submission") or {}).get("workflow_state", "unsubmitted"),
-                             "url": x.get("html_url")})
-    return sorted(rows, key=lambda r: r["due"])
+    return cv.due_assignments(cfg(), int(a.get("days", 14)), a.get("term"))
 
 
 def t_assignments(a):
@@ -132,12 +114,13 @@ def t_announcements(a):
 
 
 def t_grades(a):
+    term = cfg()["default_term"].lower()
     return [{"course": cv.course_label(c), "id": c["id"],
              "current_score": (c.get("enrollments") or [{}])[0].get("computed_current_score"),
              "current_grade": (c.get("enrollments") or [{}])[0].get("computed_current_grade")}
             for c in cv.api_get(cfg(), "courses", {"include[]": ["term", "total_scores"],
                                                    "enrollment_state": "active", "per_page": 100})
-            if (c.get("term") or {}).get("name") == cfg()["default_term"]]
+            if not term or term == "all" or term in (c.get("term") or {}).get("name", "").lower()]
 
 
 def t_get(a):
@@ -146,6 +129,10 @@ def t_get(a):
         path = path[7:]
     if path.startswith("http"):
         raise ValueError("pass a path like courses/123/modules, not a full URL")
+    decoded = urllib.parse.unquote(path)
+    if (not decoded or any(c in decoded for c in "?#\\")
+            or any(part in {".", ".."} for part in decoded.split("/"))):
+        raise ValueError("pass an API v1 path and supply query parameters in params")
     return cv.api_get(cfg(), path, a.get("params") or {}, max_pages=int(a.get("max_pages", 3)))
 
 

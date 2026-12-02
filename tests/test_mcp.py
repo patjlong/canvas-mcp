@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -72,11 +73,18 @@ class McpTests(IsolatedEnv):
         self.assertTrue(resp["result"]["isError"])
         self.assertIn("not a full URL", resp["result"]["content"][0]["text"])
 
+    def test_grades_without_default_term_lists_active_courses(self):
+        os.environ.pop("CANVAS_DEFAULT_TERM")
+        with patch("canvas.api_get", fake_api_get):
+            grades = _payload(_call("canvas_grades"))
+        self.assertEqual(grades[0]["id"], CID)
+
     def test_http_auth_header_and_path(self):
         secret = "local-test-secret"
         self.assertTrue(mcp.http_authorized("/mcp", f"Bearer {secret}", secret))
         self.assertTrue(mcp.http_authorized(f"/mcp?x=1", f"Bearer {secret}", secret))
         self.assertFalse(mcp.http_authorized("/mcp", "Bearer wrong-secret", secret))
+        self.assertFalse(mcp.http_authorized("/mcp", "Bearer invalid\u00e9", secret))
         self.assertTrue(mcp.http_authorized(f"/mcp/{secret}", "", secret))
         self.assertFalse(mcp.http_authorized("/mcp/wrong-secret", "", secret))
         self.assertFalse(mcp.http_authorized("/mcp", "", secret))

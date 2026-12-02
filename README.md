@@ -7,7 +7,7 @@ Sync a Canvas LMS account into local markdown, and let an AI assistant read that
 ## What it does
 
 - Downloads active courses into a folder of markdown: syllabus, assignments, announcements, discussions, pages, modules, calendar, and optional files.
-- Writes an inbox note and a digest of what changed since the last sync (`sync --json` for an assistant).
+- Writes an inbox note and a digest of what changed since the last sync. `sync --json` puts the digest on stdout and progress on stderr.
 - Serves the same reads as an MCP server so a client can ask "what is due?" without a browser.
 - Takes the Canvas token from `CANVAS_TOKEN` or the OS keychain. A token in a config file is ignored.
 - Uses only the Python standard library. No pip install for the tool itself.
@@ -16,7 +16,7 @@ Sync a Canvas LMS account into local markdown, and let an AI assistant read that
 
 I keep class notes in markdown, and I wanted an assistant to answer questions from the same courses I see in Canvas. I did not want that assistant to turn in work or message anyone as me. The CLI does the sync. The MCP server is a separate door that only issues HTTP GET.
 
-AI coding assistants helped build this. This portfolio pass was done in Cursor. I directed the design and the controls. Claude Code and Codex are clients I point at the read-only server: they can read the digest, and this repo gives them no write call.
+I directed the design and the controls. Grok helped prepare this export in Cursor, and Codex reviewed it. An MCP client can query coursework through the server, and an assistant with local file access can read the CLI's digest.
 
 ## Architecture
 
@@ -33,22 +33,24 @@ flowchart LR
 | Piece | Role |
 | --- | --- |
 | `canvas.py` | CLI (`profile`, `courses`, `sync`, `todo`, `upcoming`, `due`, `ics`) and the only Canvas HTTP client |
-| `canvas_mcp.py` | MCP server over stdio, or HTTP on `127.0.0.1` |
+| `canvas_mcp.py` | MCP server over stdio or a local HTTP JSON-RPC endpoint on `127.0.0.1` |
 | `~/.config/canvas-mcp/config.json` | Optional base URL, term name, and output directory. Any `token` key is ignored |
 | `~/.config/canvas-mcp/state.json` | Fingerprints of items this machine has already seen |
-| Output directory | Markdown notes, `inbox.md`, and `_sync/digest-latest.md` |
+| Output directory | `inbox.md`, course notes, and `<term>/_sync/digest-latest.md` |
 
 ## How it works
 
-Read-only is a security control, not a missing feature. Every Canvas call is an HTTP GET: `urllib.request.Request` is built with a URL and headers, and never with a body or a method. There is no tool that submits an assignment, posts a discussion, sends a message, or edits a grade. Each MCP tool is marked `readOnlyHint: true`. `canvas_get` is an escape hatch for any API v1 path, and it is still a GET. A unit test walks the AST so a later edit cannot add a POST by accident.
+The shared HTTP client creates requests with a URL and headers only, so outbound Canvas requests use GET. Each MCP tool advertises `readOnlyHint: true`. A unit test checks the request construction. The inbox request explicitly turns off Canvas's automatic mark-as-read behavior.
 
 The token is not stored in this repo. `CANVAS_TOKEN` wins if it is set. Otherwise the CLI reads the OS keychain (Windows Credential Manager, macOS `security`, or Linux `secret-tool`) for service `canvas-mcp` and account `canvas`. If a config file contains a `token` key, the program warns and does not use it. Prefer the keychain so the token is not sitting in an MCP client config either.
 
-`CANVAS_BASE_URL` is required. Nothing in the code defaults to a particular school. Example: `https://canvas.example.edu`.
+Set a Canvas base URL in `CANVAS_BASE_URL` or the config file. Use HTTPS, such as `https://canvas.example.edu`. HTTP base URLs are accepted on loopback for local development.
 
 Notes go to `CANVAS_OUTPUT_DIR`, or to `output_dir` in the config file, or to `./canvas-out`. The layout is `<output>/<term>/<course>/...` plus `inbox.md` at the output root.
 
-File downloads try a presigned URL without an `Authorization` header, because object storage rejects a presigned URL that also carries a bearer token. If that request fails, the client retries once with the header.
+The client sends the Canvas bearer only to the configured origin. API pagination and redirects stay on that origin. File downloads can follow redirects to external storage without the bearer. Links in the digest use Canvas course file pages in place of signed download URLs.
+
+`canvas due --days N` and the MCP tool `canvas_due` use the same assignment window. The default is 14 days, with a minimum of one day.
 
 Change detection uses SHA-256 or the timestamps Canvas sends. It does not use Python's built-in `hash()`, which is salted per process and would mark the syllabus as new on every run.
 
@@ -97,9 +99,7 @@ security add-generic-password -s canvas-mcp -a canvas
 secret-tool store --label="Canvas LMS" service canvas-mcp account canvas
 ```
 
-On this machine, with no credential stored under that name, the Windows lookup returned an empty string and did not raise.
-
-`./canvas-out` is gitignored. If you pick another output directory, do not commit it. `canvas sync` downloads files up to 50 MB each unless you pass `--no-files`.
+`./canvas-out` is gitignored. If you pick another output directory, do not commit it. By default, `canvas sync` skips files that Canvas reports are over 50 MB. Pass `--no-files` to skip downloads.
 
 Config file (optional, no token), at `~/.config/canvas-mcp/config.json`:
 
@@ -135,7 +135,7 @@ Stdio is the one to use. Placeholders only:
 
 Omit `CANVAS_TOKEN` when the keychain holds it. Then the client config does not contain the token.
 
-Local HTTP, if a client cannot speak stdio. Default port is 8799. During packaging I started `python canvas_mcp.py --http --port 18799` with `CANVAS_MCP_SECRET` set, posted `initialize` with `Authorization: Bearer <secret>`, and got HTTP 200 plus the server info JSON. The same POST with no header returned HTTP 401 and `{"error":"unauthorized"}`. I then stopped the process.
+Local HTTP accepts JSON-RPC POSTs. The default port is 8799. The review ran `python canvas_mcp.py --http --port 18799` with a temporary `CANVAS_MCP_SECRET`. An `initialize` POST returned HTTP 200 with the correct bearer and HTTP 401 without it. The process was then stopped.
 
 ```powershell
 # set CANVAS_BASE_URL and the token or keychain first
@@ -155,27 +155,24 @@ From the repo root:
 python -m unittest discover -s tests -v
 ```
 
-Python 3.12.10, last run during packaging:
+Python 3.12.10, verified during review:
 
 ```text
-Ran 30 tests in 0.329s
-
-OK
+37 tests passed.
 ```
 
-The tests mock Canvas. They use fictional courses and people. They check token precedence (env, then keychain, never the config file), pagination, the presigned-download header rule, a full sync into a temp directory, a second sync with no changes, MCP `readOnlyHint`, and that every `Request(...)` in `canvas.py` is a GET.
+The tests mock Canvas with fictional courses and people. They cover token lookup, pagination, file download authentication, sync and change detection, the CLI due window, GET request construction, and MCP tool annotations.
 
 ## Project status and limitations
 
-This is a personal study tool. It is not a published Canvas app and it is not on PyPI. It works on your machine, with your token.
+This is a personal study tool distributed as Python source.
 
-- The MCP server can read anything the token can read, including grades and inbox text. `canvas_get` widens that to any v1 path. It still cannot change Canvas. Do not point an untrusted client at it.
-- `canvas ics` prints a personal calendar URL from Canvas. Treat that URL like a secret. Do not commit it.
+- `canvas_get` can request API v1 paths with your token's access, including grades and inbox text. Canvas can record activity or have other server-side effects when it handles a GET. Connect only clients you trust.
+- `canvas ics` and `canvas profile` print a personal calendar URL from Canvas. Treat that URL like a secret. Do not commit it.
 - Sync writes assignment text, announcements, and inbox messages to disk.
-- `canvas due --days` is accepted and not applied. The command uses Canvas's upcoming bucket. The MCP tool `canvas_due` does honor `days`.
 - The first sync marks every item as new.
-- HTTP mode is localhost only. Stdio does not need `CANVAS_MCP_SECRET`.
-- I did not run a sync against a live Canvas account in this packaging pass.
+- HTTP mode is localhost only and handles JSON-RPC POSTs. Clients requiring SSE streams or MCP sessions should use stdio if they support it.
+- No live Canvas requests were made in this export or review. macOS and Linux keychain paths are untested. The review used mocked credentials on Windows.
 
 ## Repo layout
 
@@ -195,6 +192,7 @@ canvas-mcp/
     fake_canvas.py
     support.py
     test_api.py
+    test_cli.py
     test_config.py
     test_html.py
     test_mcp.py

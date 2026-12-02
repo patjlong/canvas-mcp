@@ -42,13 +42,14 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import re
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -217,9 +218,14 @@ def load_config():
         die(f"config must be a JSON object: {path}")
     base = (os.environ.get("CANVAS_BASE_URL") or cfg.get("base_url") or "")
     base = str(base).strip().rstrip("/")
-    if not base or not re.match(r"https?://", base):
-        die("no Canvas base URL. Set CANVAS_BASE_URL or base_url in the config "
-            "file. Example: https://canvas.example.edu")
+    try:
+        url = urllib.parse.urlsplit(base)
+        url_origin(base)
+        if url.query or url.fragment:
+            raise ValueError
+    except ValueError:
+        die("no valid Canvas base URL. Set CANVAS_BASE_URL or base_url in the config "
+            "file. Use HTTPS (or HTTP on loopback). Example: https://canvas.example.edu")
     token = resolve_token(cfg)
     cfg.pop("token", None)
     cfg["base_url"] = base
@@ -235,6 +241,8 @@ def load_config():
     if not cfg["token"]:
         die("no Canvas token. Set CANVAS_TOKEN or store it in the OS keychain "
             f"(service {KEYCHAIN_SERVICE}, account {KEYCHAIN_ACCOUNT}).")
+    if not all(33 <= ord(c) <= 126 for c in token):
+        die("invalid Canvas token format")
     return cfg
 
 
@@ -268,11 +276,36 @@ def die(msg):
 
 # ------------------------------------------------------------------- http ----
 
-def _request(url, headers, allow_auth=True):
+def url_origin(url):
+    parsed = urllib.parse.urlsplit(url)
+    loopback = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    if (not parsed.hostname or parsed.username is not None
+            or (parsed.scheme != "https" and not (parsed.scheme == "http" and loopback))):
+        raise ValueError("expected an HTTPS URL or a loopback HTTP URL")
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+    return parsed.scheme, parsed.hostname, port
+
+
+class _CanvasRedirects(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allow_external):
+        self.allow_external = allow_external
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        external = url_origin(req.full_url) != url_origin(newurl)
+        if external and not self.allow_external:
+            raise ValueError("Canvas API redirect changed origin")
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if external:
+            redirected.remove_header("Authorization")
+        return redirected
+
+
+def _request(url, headers, timeout=60, *, allow_external=False):
     """GET only. Request() with no data and no method is an HTTP GET.
     This client never sends POST, PUT, PATCH, or DELETE to Canvas."""
     req = urllib.request.Request(url, headers=headers)
-    return urllib.request.urlopen(req, timeout=60)
+    opener = urllib.request.build_opener(_CanvasRedirects(allow_external))
+    return opener.open(req, timeout=timeout)
 
 
 def api_raw(cfg, path, params=None):
@@ -281,9 +314,19 @@ def api_raw(cfg, path, params=None):
         url = path
     else:
         url = f"{cfg['base_url']}/api/v1/{path.lstrip('/')}"
+    if url_origin(url) != url_origin(cfg["base_url"]):
+        raise ValueError("Canvas API URL changed origin")
     if params:
         sep = "&" if "?" in url else "?"
         url = url + sep + urllib.parse.urlencode(params, doseq=True)
+    parsed = urllib.parse.urlsplit(url)
+    route = posixpath.normpath(urllib.parse.unquote(parsed.path))
+    if re.fullmatch(r".*/api/v1/conversations/[^/]+", route, re.I):
+        # Canvas can mark a conversation read on GET unless explicitly disabled.
+        query = [(key, value) for key, value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+                 if key not in {"auto_mark_as_read", "auto_mark_as_read[]"}]
+        query.append(("auto_mark_as_read", "false"))
+        url = parsed._replace(query=urllib.parse.urlencode(query)).geturl()
     headers = {"Authorization": f"Bearer {cfg['token']}", "User-Agent": UA}
     for attempt in range(4):
         try:
@@ -298,7 +341,7 @@ def api_raw(cfg, path, params=None):
                 time.sleep(2 * (attempt + 1))
                 continue
             raise
-    raise RuntimeError(f"gave up after retries: {url}")
+    raise RuntimeError("Canvas API request exhausted its retries")
 
 
 def api_get(cfg, path, params=None, paginate=True, max_pages=20):
@@ -333,34 +376,24 @@ def api_get_safe(cfg, path, params=None, default=None):
 
 
 def download_url(url, dest, cfg):
-    """Download a Canvas file. File URLs carry a signed verifier, so try
-    unauthenticated first; S3 rejects requests with both a presigned query
-    and an Authorization header."""
+    """Use bearer auth only at the Canvas origin. Signed URLs work without it."""
+    same_origin = url_origin(url) == url_origin(cfg["base_url"])
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     headers = {"User-Agent": UA}
-    if "verifier=" not in url:
+    if same_origin and not urllib.parse.urlsplit(url).query:
         headers["Authorization"] = f"Bearer {cfg['token']}"
-    req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=300) as resp, open(tmp, "wb") as f:
-            while True:
-                chunk = resp.read(1 << 16)
-                if not chunk:
-                    break
-                f.write(chunk)
-    except urllib.error.HTTPError:
-        if "Authorization" not in headers:
-            headers["Authorization"] = f"Bearer {cfg['token']}"
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=300) as resp, open(tmp, "wb") as f:
-                while True:
-                    chunk = resp.read(1 << 16)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-        else:
+        resp = _request(url, headers, timeout=300, allow_external=True)
+    except urllib.error.HTTPError as error:
+        if (not same_origin or "Authorization" in headers
+                or url_origin(error.geturl()) != url_origin(cfg["base_url"])):
             raise
+        headers["Authorization"] = f"Bearer {cfg['token']}"
+        resp = _request(url, headers, timeout=300, allow_external=True)
+    with resp, tmp.open("wb") as f:
+        while chunk := resp.read(1 << 16):
+            f.write(chunk)
     tmp.replace(dest)
 
 
@@ -589,8 +622,7 @@ def sync_course(cfg, course, root, state, changes, opts):
                    f"{syl}\n")
         if write_md(cdir / "syllabus.md", content):
             track(state, changes, item_key("syllabus", cid, "body"),
-                  # 2026-11-19: was hash(syl), which Python salts per process,
-                  # so every run reported "Syllabus page updated" (780 false lines).
+                  # Built-in hash() changes across processes and causes false updates.
                   hashlib.sha256(syl.encode("utf-8")).hexdigest()[:16],
                   {"course": label, "kind": "syllabus", "title": "Syllabus page updated",
                    "url": f"{base}/courses/{cid}/assignments/syllabus"})
@@ -738,10 +770,10 @@ def sync_course(cfg, course, root, state, changes, opts):
                 state["files"][key] = fp
                 changes.append({"course": label, "kind": "file", "title": f.get("display_name", "?"),
                                 "detail": f"{size_mb:.1f} MB -> files/{rel.as_posix()}",
-                                "url": f.get("url", ""), "new": True})
+                                "url": f"{base}/courses/{cid}/files/{f['id']}", "new": True})
                 got += 1
             except Exception as e:
-                print(f"  ! file {f.get('display_name')}: {e}", file=sys.stderr)
+                print(f"  ! file {f.get('display_name')}: {type(e).__name__}", file=sys.stderr)
         files_note = f"{got} downloaded, {skipped} skipped (> {opts.max_file_mb} MB)"
 
     # -- course overview note (folder note, same name as folder) ----------
@@ -761,7 +793,8 @@ def sync_course(cfg, course, root, state, changes, opts):
                   f"[[modules]] and [[calendar]].\n")
     write_md(cdir / f"{label}.md", overview)
     print(f"  synced {label}: {len(assignments)} assignments, {len(anns)} announcements, "
-          f"{len(pages)} pages" + (f", files: {files_note}" if files_note else ""))
+          f"{len(pages)} pages" + (f", files: {files_note}" if files_note else ""),
+          file=sys.stderr if opts.json else sys.stdout)
 
 
 def sync_inbox(cfg, out_dir, state, changes):
@@ -774,7 +807,8 @@ def sync_inbox(cfg, out_dir, state, changes):
               {"course": "Inbox", "kind": "message", "title": c.get("subject") or "(no subject)",
                "detail": f"from {', '.join(p.get('name','?') for p in c.get('participants',[])[:3])}",
                "url": f"{cfg['base_url']}/conversations/{c['id']}"})
-        full = api_get_safe(cfg, f"conversations/{c['id']}", default={}) or {}
+        full = api_get_safe(cfg, f"conversations/{c['id']}",
+                            {"auto_mark_as_read": "false"}, default={}) or {}
         lines.append(f"\n## {c.get('subject') or '(no subject)'}")
         lines.append(f"- Participants: {', '.join(p.get('name','?') for p in full.get('participants', []))}")
         lines.append(f"- Last message: {localfmt(c.get('last_message_at'))}"
@@ -831,12 +865,13 @@ def cmd_sync(cfg, args):
     courses = pick_courses(cfg, term_name, args.course)
     if not courses:
         die(f"no active courses match term '{term_name}'")
-    print(f"Syncing {len(courses)} course(s) for '{term_name}' into {term_dir}")
+    progress = sys.stderr if args.json else sys.stdout
+    print(f"Syncing {len(courses)} course(s) for '{term_name}' into {term_dir}", file=progress)
     first_run = state.get("last_sync") is None
     for c in courses:
         sync_course(cfg, c, term_dir, state, changes, args)
     n = sync_inbox(cfg, root, state, changes)
-    print(f"  synced inbox: {n} conversations")
+    print(f"  synced inbox: {n} conversations", file=progress)
     if first_run and not args.json:
         print("  (first run: everything counts as NEW)")
     state["last_sync"] = stamp()
@@ -878,21 +913,34 @@ def cmd_upcoming(cfg, args):
         print(f"- {when}  {it.get('title','?')}  ({it.get('context_name','') or ''})")
 
 
-def cmd_due(cfg, args):
-    # --days is accepted and not applied. Canvas bucket=upcoming picks the
-    # window. The MCP tool canvas_due is the one that honors days.
-    courses = pick_courses(cfg, args.term or cfg["default_term"], None)
+def due_assignments(cfg, days, term=None):
+    now = now_local()
+    horizon = now + timedelta(days=max(1, days))
+    courses = pick_courses(cfg, term or cfg["default_term"], None)
     rows = []
     for c in courses:
         for a in api_get_safe(cfg, f"courses/{c['id']}/assignments",
-                              {"per_page": 100, "bucket": "upcoming", "include[]": ["submission"]}):
-            if a.get("due_at"):
-                rows.append((a["due_at"], course_label(c), a.get("name", "?"),
-                             (a.get("submission") or {}).get("workflow_state", "unsubmitted")))
-    rows.sort()
-    for due, label, name, status in rows:
-        d = localfmt(due)
-        print(f"- {d}  [{label}] {name}  ({status})")
+                              {"per_page": 100, "include[]": ["submission"]}):
+            due = a.get("due_at")
+            if not isinstance(due, str):
+                continue
+            try:
+                dt = datetime.fromisoformat(due.replace("Z", "+00:00")).astimezone()
+            except ValueError:
+                continue
+            if now <= dt <= horizon:
+                rows.append((dt, {"due": due, "course": course_label(c), "assignment": a.get("name"),
+                                  "status": (a.get("submission") or {}).get("workflow_state", "unsubmitted"),
+                                  "url": a.get("html_url")}))
+    return [row for _, row in sorted(rows, key=lambda item: item[0])]
+
+
+def cmd_due(cfg, args):
+    rows = due_assignments(cfg, args.days, args.term)
+    for row in rows:
+        due = localfmt(row["due"])
+        name = row["assignment"] or "?"
+        print(f"- {due}  [{row['course']}] {name}  ({row['status']})")
     if not rows:
         print("No upcoming due dates found.")
 
@@ -918,7 +966,7 @@ def main():
     sub.add_parser("todo", help="Canvas to-do list")
     sub.add_parser("upcoming", help="upcoming events and due dates")
     p = sub.add_parser("due", help="upcoming assignment due dates by course")
-    p.add_argument("--days", type=int, default=14)
+    p.add_argument("--days", type=int, default=14, help="days ahead (default: 14, minimum: 1)")
     p.add_argument("--term")
     sub.add_parser("ics", help="print personal ICS calendar feed URL")
     args = ap.parse_args()

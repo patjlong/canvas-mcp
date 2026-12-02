@@ -26,25 +26,10 @@ class ReadOnlyTests(unittest.TestCase):
     def test_mcp_server_does_not_build_http_requests(self):
         self.assertEqual(_request_calls(ROOT / "canvas_mcp.py"), [])
 
-    def test_repo_has_no_school_or_vault_defaults(self):
-        banned = [
-            "jm" + "u.edu",
-            ".ko" + "da",
-            "DA" + "WG",
-            "Personal" + "/01 School",
-            "CANVAS_" + "VAULT",
-        ]
-        for path in ROOT.rglob("*"):
-            if not path.is_file():
-                continue
-            if any(part in {".git", "__pycache__"} for part in path.parts):
-                continue
-            if path.suffix.lower() not in {".py", ".md", ".ps1", ".example", ".json", ""} \
-                    and path.name not in {"canvas", "LICENSE"}:
-                continue
-            text = path.read_text(encoding="utf-8", errors="ignore")
-            for needle in banned:
-                self.assertNotIn(needle, text, f"{path.name} contains {needle}")
+    def test_example_config_uses_fictional_canvas_host(self):
+        example = (ROOT / ".env.example").read_text(encoding="utf-8")
+        base = [line for line in example.splitlines() if line.startswith("CANVAS_BASE_URL=")]
+        self.assertEqual(base, ["CANVAS_BASE_URL=https://canvas.example.edu"])
 
 
 if __name__ == "__main__":

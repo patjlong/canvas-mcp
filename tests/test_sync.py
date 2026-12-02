@@ -14,15 +14,6 @@ def _args(**overrides):
     return argparse.Namespace(**values)
 
 
-def _parse_json(text):
-    start = text.find("\n{")
-    if start == -1:
-        start = text.find("{")
-    else:
-        start += 1
-    return json.loads(text[start:])
-
-
 class SyncTests(IsolatedEnv):
     def test_sync_writes_markdown_and_second_run_is_quiet(self):
         calls = []
@@ -34,13 +25,13 @@ class SyncTests(IsolatedEnv):
         cfg = cv.load_config()
         with patch("canvas.api_get", tracking):
             buf = StringIO()
-            with patch("sys.stdout", buf):
+            with patch("sys.stdout", buf), patch("sys.stderr", StringIO()):
                 cv.cmd_sync(cfg, _args())
-            first = _parse_json(buf.getvalue())
+            first = json.loads(buf.getvalue())
             buf2 = StringIO()
-            with patch("sys.stdout", buf2):
+            with patch("sys.stdout", buf2), patch("sys.stderr", StringIO()):
                 cv.cmd_sync(cfg, _args())
-            second = _parse_json(buf2.getvalue())
+            second = json.loads(buf2.getvalue())
 
         self.assertGreater(len(first["changes"]), 0)
         self.assertEqual(second["changes"], [])
@@ -69,7 +60,7 @@ class SyncTests(IsolatedEnv):
         blob = "\n".join(
             p.read_text(encoding="utf-8")
             for p in (self.root / "out").rglob("*.md"))
-        self.assertNotIn("jm" + "u.edu", blob)
+        self.assertNotIn("test-token", blob)
 
     def test_unknown_term_exits(self):
         os_term = "No Such Term"
@@ -79,3 +70,27 @@ class SyncTests(IsolatedEnv):
             with self.assertRaises(SystemExit):
                 cv.cmd_sync(cfg, _args(term=os_term, json=False))
         self.assertIn("No Such Term", buf.getvalue())
+
+    def test_file_digest_omits_the_signed_download_url(self):
+        url = "https://files.example.com/widget?verifier=fictional-signature"
+        files = [{"id": 9, "display_name": "Widget.txt", "url": url, "size": 5}]
+
+        def files_api(cfg, path, params=None, paginate=True, max_pages=20):
+            if path == f"courses/{CID}/files":
+                return files
+            if path == f"courses/{CID}/folders":
+                return []
+            return fake_api_get(cfg, path, params, paginate, max_pages)
+
+        out = StringIO()
+        with patch("canvas.api_get", files_api), patch("canvas.download_url") as download, \
+                patch("sys.stdout", out), patch("sys.stderr", StringIO()):
+            cv.cmd_sync(cv.load_config(), _args(files=True))
+        self.assertEqual(download.call_args.args[0], url)
+        link = f"https://canvas.example.edu/courses/{CID}/files/9"
+        console = out.getvalue()
+        digest = (self.root / "out" / "Example Term" / "_sync" /
+                  "digest-latest.md").read_text(encoding="utf-8")
+        for output in (console, digest):
+            self.assertIn(link, output)
+            self.assertNotIn("fictional-signature", output)
