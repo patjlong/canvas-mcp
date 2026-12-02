@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# canvas - wrapper for canvas.py (Git Bash on Windows, and macOS or Linux)
+# Probes for a real interpreter: the Windows Store 'python3' alias stub fails the import test.
+DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# Git Bash: hand Windows python a path it can open (no-op on macOS)
+command -v cygpath >/dev/null 2>&1 && DIR=$(cygpath -m "$DIR")
+for PY in python3 python py; do
+  if "$PY" -c "import sys" >/dev/null 2>&1; then
+    exec "$PY" "$DIR/canvas.py" "$@"
+  fi
+done
+echo "canvas: no working python found" >&2
+exit 1
