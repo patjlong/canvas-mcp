@@ -23,3 +23,13 @@ As a business information systems student without a computer science degree, I a
 ## What I'd do differently
 
 A fix only counts once it lands in the single copy every machine runs, and a long-lived token returning 401 should alert immediately.
+
+## Skills applied
+
+- Python standard-library HTTP: GET, `Link` header pagination, and retries on rate limits and 5xx responses.
+- A small HTML-to-Markdown converter for syllabus and assignment text.
+- MCP over stdio (JSON-RPC `initialize`, `tools/list`, `tools/call`) with `readOnlyHint` on every tool, plus an optional localhost HTTP transport.
+- Secret handling: `CANVAS_TOKEN` or the OS keychain (Windows Credential Manager, macOS Keychain, Linux `secret-tool`). A token key in JSON is ignored.
+- I used `unittest` with fictional API responses to check sync and the agent tools without contacting Canvas.
+- An AST check that the HTTP client cannot grow a POST, PUT, PATCH, or DELETE without a test failing.
+- I used the tool list and the shared GET client to limit what the agent can request.
