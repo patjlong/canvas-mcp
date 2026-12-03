@@ -18,6 +18,15 @@ I keep class notes in markdown, and I wanted an assistant to answer questions fr
 
 I directed the design and the controls. Grok helped prepare this export in Cursor, and Codex reviewed it. An MCP client can query coursework through the server, and an assistant with local file access can read the CLI's digest.
 
+## How I build with AI
+
+In general I don't build with one coding assistant. I combine and orchestrate several: Claude Code, Codex, Gemini through Antigravity, Grok, and local Qwen models. Not every tool works on every project. On this one:
+
+- Claude and Codex are also the tool's users. Their watchers read the CLI's `sync --json` digest, so the output format was designed for an agent to parse.
+- Grok prepared this portfolio export in Cursor.
+- Codex reviewed the export from a different provider. Its review found that Canvas marks conversations read on a GET, kept the bearer token on the configured HTTPS origin, replaced signed download URLs in digests and unified `--days` across the CLI and the MCP tool. Tests grew from 30 to 37 methods.
+- Claude Code orchestrated the export and screened it for leaks, with me directing and approving.
+
 ## Architecture
 
 ```mermaid
